@@ -1,0 +1,22 @@
+upstream odoo_backend { server 127.0.0.1:8069; }
+upstream odoo_longpoll { server 127.0.0.1:8072; }
+server {
+    listen 80;
+    server_name {{ domain|default('_') }};
+    access_log /var/log/nginx/odoo_access.log;
+    error_log  /var/log/nginx/odoo_error.log warn;
+    proxy_read_timeout 720s;
+    proxy_connect_timeout 60s;
+    proxy_send_timeout 60s;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_set_header Connection "";
+    location /longpolling/ { proxy_pass http://odoo_longpoll; }
+    location /            { proxy_pass http://odoo_backend; proxy_redirect off; }
+    client_max_body_size 64m;
+}

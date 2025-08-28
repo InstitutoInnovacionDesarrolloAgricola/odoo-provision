@@ -1,0 +1,277 @@
+---
+# PLAY 1: Crear Droplet en DigitalOcean
+- name: DO | Crear droplet Odoo del cliente
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    do_name: "odoo14-{{ client_slug }}"
+  tasks:
+    - name: Generar contraseña DB del cliente
+      set_fact:
+        db_password: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+
+    - name: Generar admin_passwd (master password)
+      set_fact:
+        admin_passwd: "{{ lookup('password', '/dev/null length=32 chars=hexdigits') }}"
+   
+    - name: Registrar en hostvars['localhost'] las vars del survey
+      set_fact:
+        client_slug: "{{ client_slug }}"
+        domain: "{{ domain | default(omit) }}"
+        pg_host: "{{ pg_host }}"
+        pg_port: "{{ pg_port | default('5432') }}"
+
+    - name: Buscar VPC por nombre (opcional)
+      community.digitalocean.digital_ocean_vpc_info:
+        oauth_token: "{{ do_api_token }}"
+      register: vpcs
+
+    - name: Fijar vpc_uuid si vpc_name viene en survey
+      set_fact:
+        vpc_uuid_resolved: "{{ (vpcs.data | selectattr('name','equalto', vpc_name) | list | first).id if (vpc_name|default('')) else (vpc_uuid|default('')) }}"
+
+    - name: Asegurar que existe la SSH key (por nombre) y capturar ID
+      community.digitalocean.digital_ocean_sshkey_info:
+        oauth_token: "{{ do_api_token }}"
+      register: do_keys
+
+    - name: Obtener ID de la ssh key por nombre
+      set_fact:
+        ssh_key_id: "{{ (do_keys.data|selectattr('name','equalto', ssh_key_name)|list|first).id }}"
+      when: ssh_key_name is defined
+
+    - name: Crear Droplet
+      community.digitalocean.digital_ocean_droplet:
+        state: present
+        name: "{{ do_name }}"
+        oauth_token: "{{ do_api_token }}"
+        region: "{{ region }}"
+        size: "{{ size }}"
+        image: "{{ image }}"
+        monitoring: true
+        backups: false
+        ipv6: true
+        vpc_uuid: "{{ vpc_uuid_resolved | default(omit) }}"
+        ssh_keys: "{{ [ssh_key_id] if (ssh_key_id|default('')) else omit }}"
+        tags: ["client:{{ client_slug }}","role:odoo"]
+      register: droplet
+
+    - name: Registrar IPs del droplet
+      set_fact:
+        odoo_public_ip:  "{{ droplet.data.ip_address }}"
+        odoo_private_ip: "{{ (droplet.data.networks.v4 | selectattr('type','equalto','private') | list | first).ip_address | default(droplet.data.ip_address) }}"
+
+    - name: Esperar SSH en el droplet
+      wait_for:
+        host: "{{ odoo_public_ip }}"
+        port: 22
+        timeout: 600
+
+    - name: Añadir host dinámico para siguiente play
+      add_host:
+        name: "{{ odoo_public_ip }}"
+        groups: new_odoo
+        ansible_user: root
+        odoo_private_ip: "{{ odoo_private_ip }}"
+        db_password: "{{ db_password }}"
+        admin_passwd: "{{ admin_passwd }}"
+
+# PLAY 2: Configurar servidor de BBDD
+- name: DB | Crear rol + DB y autorizar IP del Odoo
+  hosts: db
+  become: true
+  vars:
+    db_name: "odoo_{{ client_slug }}"
+    db_role: "odoo_{{ client_slug }}"
+  tasks:
+    - name: Crear rol
+      community.postgresql.postgresql_user:
+        name: "{{ db_role }}"
+        password: "{{ hostvars['localhost']['db_password'] }}"
+        role_attr_flags: "NOSUPERUSER,NOCREATEDB,NOCREATEROLE,LOGIN"
+        state: present
+        become_user: postgres
+
+    - name: Crear base
+      community.postgresql.postgresql_db:
+        name: "{{ db_name }}"
+        owner: "{{ db_role }}"
+        encoding: "UTF8"
+        template: "template0"
+        state: present
+        become_user: postgres
+
+    - name: Extensiones
+      community.postgresql.postgresql_query:
+        db: "{{ db_name }}"
+        query: |
+          CREATE EXTENSION IF NOT EXISTS pg_trgm;
+          CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+        become_user: postgres
+
+    - name: Autorizar IP del Odoo en pg_hba.conf
+      lineinfile:
+        path: "/etc/postgresql/14/main/pg_hba.conf"
+        line: "host    all     {{ db_role }}    {{ hostvars['localhost']['odoo_private_ip'] }}/32    scram-sha-256"
+        state: present
+
+    - name: Recargar PostgreSQL
+      command: pg_ctlcluster 14 main reload
+
+    - name: UFW | permitir 5432 desde IP privada del Odoo
+      command: "ufw allow from {{ hostvars['localhost']['odoo_private_ip'] }} to any port 5432 proto tcp"
+      register: ufw_5432
+      changed_when: "'Skipping' not in ufw_5432.stdout | default('')"
+      ignore_errors: true
+
+# PLAY 3: Instalar y configurar Odoo 14
+- name: Odoo | Instalar y configurar Odoo 14
+  hosts: new_odoo
+  become: true
+  vars:
+    pg_host: "{{ hostvars['localhost']['pg_host'] }}"
+    pg_port: "{{ hostvars['localhost']['pg_port'] }}"
+    db_name: "odoo_{{ hostvars['localhost']['client_slug'] }}"
+    db_role: "odoo_{{ hostvars['localhost']['client_slug'] }}"
+    db_password: "{{ hostvars['localhost']['db_password'] }}"
+    admin_passwd: "{{ hostvars['localhost']['admin_passwd'] }}"
+    domain: "{{ hostvars['localhost']['domain'] }}"
+  tasks:
+    - name: Paquetes base y swap
+      apt:
+        name:
+          - git
+          - build-essential
+          - libxml2-dev
+          - libxslt1-dev
+          - libldap2-dev
+          - libsasl2-dev
+          - libffi-dev
+          - libjpeg-dev
+          - libpq-dev
+          - zlib1g-dev
+          - libtiff5-dev
+          - libopenjp2-7
+          - libfreetype6-dev
+          - liblcms2-dev
+          - libwebp-dev
+          - libharfbuzz-dev
+          - libfribidi-dev
+          - libxcb1-dev
+          - nodejs
+          - npm
+          - postgresql-client
+          - wkhtmltopdf
+          - nginx
+          - ufw
+          - software-properties-common
+        state: present
+        update_cache: true
+
+    - name: Crear swap (si no existe)
+      shell: |
+        [ -f /swapfile ] || (fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile && echo '/swapfile none swap sw 0 0' >> /etc/fstab)
+        sysctl -w vm.swappiness=10
+        echo 'vm.swappiness=10' > /etc/sysctl.d/99-swap.conf
+      args: { executable: /bin/bash }
+
+    - name: Instalar Python 3.8 (deadsnakes)
+      apt_repository:
+        repo: ppa:deadsnakes/ppa
+      register: addrepo
+
+    - name: apt update
+      apt:
+        update_cache: true
+      when: addrepo is changed
+
+    - name: Paquetes Python 3.8
+      apt:
+        name:
+          - python3.8
+          - python3.8-venv
+          - python3.8-dev
+        state: present
+
+    - name: Usuario/dirs Odoo
+      user: { name: odoo, system: true, home: /opt/odoo, shell: /bin/bash }
+    - file: { path: /opt/odoo/src, state: directory, owner: odoo, group: odoo, mode: "0755" }
+    - file: { path: /opt/odoo/custom-addons, state: directory, owner: odoo, group: odoo, mode: "0755" }
+    - file: { path: /opt/odoo/logs, state: directory, owner: odoo, group: odoo, mode: "0755" }
+
+    - name: Código Odoo + venv
+      become_user: odoo
+      shell: |
+        set -e
+        cd /opt/odoo/src
+        [ -d odoo14 ] || git clone --depth=1 -b 14.0 https://github.com/odoo/odoo.git odoo14
+        /usr/bin/python3.8 -m venv /opt/odoo/venv38
+        /opt/odoo/venv38/bin/pip install --upgrade pip setuptools wheel
+        /opt/odoo/venv38/bin/pip install -r odoo14/requirements.txt 'gevent==20.9.0' 'greenlet==0.4.17' psycopg2-binary
+
+    - name: odoo.conf
+      template: { src: templates/odoo.conf.j2, dest: /etc/odoo.conf, owner: odoo, group: odoo, mode: "0640" }
+
+    - name: systemd unit
+      template: { src: templates/odoo.service.j2, dest: /etc/systemd/system/odoo.service, mode: "0644" }
+
+    - name: Habilitar y arrancar Odoo
+      systemd: { name: odoo, enabled: true, state: started, daemon_reload: true }
+
+    - name: Inicializar DB del cliente (en frío)
+      systemd: { name: odoo, state: stopped }
+      changed_when: false
+
+    - name: odoo-bin -i base
+      become_user: odoo
+      command: >
+        /opt/odoo/venv38/bin/python3 /opt/odoo/src/odoo14/odoo-bin
+        -c /etc/odoo.conf -d {{ db_name }} -i base --without-demo=all --load-language=es_ES --stop-after-init
+
+    - name: Arrancar Odoo
+      systemd: { name: odoo, state: started }
+
+    - name: Nginx vhost
+      template: { src: templates/nginx-odoo.j2, dest: /etc/nginx/sites-available/odoo14, mode: "0644" }
+
+    - name: Activar vhost
+      file: { src: /etc/nginx/sites-available/odoo14, dest: /etc/nginx/sites-enabled/odoo14, state: link }
+
+    - file: { path: /etc/nginx/sites-enabled/default, state: absent }
+
+    - command: nginx -t
+    - systemd: { name: nginx, state: reloaded, enabled: true }
+
+    - name: UFW (solo SSH + Nginx)
+      shell: |
+        ufw default deny incoming
+        ufw default allow outgoing
+        ufw allow OpenSSH
+        ufw allow 'Nginx Full'
+        yes | ufw enable
+        ufw status
+      args: { executable: /bin/bash }
+
+    - name: Backup script
+      copy: { src: files/backup_odoo.sh, dest: /usr/local/bin/backup_{{ db_name }}.sh, mode: "0755" }
+
+    - name: Cron diario backup
+      cron:
+        name: "Backup Odoo {{ db_name }}"
+        minute: "35"
+        hour: "3"
+        job: "/usr/local/bin/backup_{{ db_name }}.sh >/dev/null 2>&1"
+
+    - name: Logrotate
+      copy: { src: files/logrotate-odoo, dest: /etc/logrotate.d/odoo_{{ client_slug }}, mode: "0644" }
+
+    - name: Mostrar salidas útiles
+      debug:
+        msg:
+          - "Cliente: {{ client_slug }}"
+          - "DB: {{ db_name }} / User: {{ db_role }} / PASS: {{ db_password }}"
+          - "Odoo IP pública: {{ inventory_hostname }}"
+          - "Odoo IP privada: {{ odoo_private_ip }}"
+          - "URL: http://{{ domain | default(inventory_hostname) }}"
+

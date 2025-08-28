@@ -1,0 +1,12 @@
+[Unit]
+Description=Odoo 14 ({{ client_slug }})
+After=network.target
+[Service]
+Type=simple
+User=odoo
+Group=odoo
+ExecStart=/opt/odoo/venv38/bin/python3 /opt/odoo/src/odoo14/odoo-bin -c /etc/odoo.conf
+Restart=always
+LimitNOFILE=65535
+[Install]
+WantedBy=multi-user.target

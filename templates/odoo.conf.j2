@@ -1,0 +1,23 @@
+[options]
+; --- conexión a Postgres ---
+db_host = {{ pg_host }}
+db_port = {{ pg_port }}
+db_user = {{ db_role }}
+db_password = {{ db_password }}
+
+; --- Odoo ---
+admin_passwd = {{ admin_passwd }}
+logfile = /opt/odoo/logs/odoo.log
+
+; MONO-TENANT: mostramos solo la base del cliente
+list_db = False
+dbfilter = ^{{ db_name }}$
+
+; detrás de Nginx
+proxy_mode = True
+longpolling_port = 8072
+
+; workers prudentes para 1 vCPU / 1 GB
+workers = 2
+limit_time_cpu = 120
+limit_time_real = 240
